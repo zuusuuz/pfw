@@ -1,0 +1,8 @@
+# build output (python3 dev/build.py)
+dev/dist/
+__pycache__/
+*.pyc
+# editor and OS clutter
+.DS_Store
+*.swp
+*~

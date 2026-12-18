@@ -1,0 +1,245 @@
+#!/bin/bash
+# public-firewall: keeps internet-facing Docker apps away from the rest of your home network.
+# Apps and what they may reach are listed in /etc/public-firewall.conf
+# Managed by pfw (the TUI), but works fine on its own.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/public-firewall.conf
+DIR=/var/lib/public-firewall
+RULES=$DIR/rules.nft
+NAMES=$DIR/names
+TABLE="inet public_firewall"
+LOGGROUP=7710   # nflog group the pfw logger listens on
+VERSION=5
+mkdir -p "$DIR"
+mode() { cat "$DIR/mode" 2>/dev/null || echo off; }
+die()  { echo "public-firewall: $*" >&2; exit 1; }
+conf() { sed 's/#.*//' "$CONF" 2>/dev/null; }
+setting() { conf | awk -v k="$1" '$1=="set" && $2==k {$1=$2=""; sub(/^ +/,""); print; exit}'; }
+nftlist() { echo "$*" | tr ',' ' ' | xargs | sed 's/ /, /g'; }   # "a b,c" -> "a, b, c"
+
+build() { # writes the rules to $1 and the bridge names to $2
+  local kind app amode where port proto id br bridges="" watching="" allow="" same="" n=0 m lan logal lg
+  : > "$2"
+  lan=$(nftlist "$(setting lan)")
+  [ -n "$lan" ] || { echo "ERROR: no 'set lan <your home network>' line in $CONF" >&2; return 2; }
+  logal=$(setting log-allowed); logal=${logal:-home}
+  lg="limit rate 25/second burst 50 packets log group $LOGGROUP"
+  m=$(mode)
+  while read -r kind app amode _; do
+    [ "$kind" = app ] || continue
+    [ "$amode" = paused ] && continue
+    br=$(docker network inspect "$app" 2>/dev/null | python3 -c 'import json, sys; n = json.load(sys.stdin)[0]; print((n.get("Options") or {}).get("com.docker.network.bridge.name") or "br-" + n["Id"][:12])' 2>/dev/null) || { echo "WARNING: no Docker network called $app" >&2; continue; }
+    ip link show "$br" >/dev/null 2>&1 || echo "WARNING: $app should use $br, but there's no such interface" >&2
+    echo "$br $app" >> "$2"
+    bridges+="\"$br\", "
+    { [ "$m" = watch ] || [ "$amode" = watch ]; } && watching+="\"$br\", "
+    same+="    iifname \"$br\" oifname \"$br\" return"$'\n'
+  done < <(conf)
+  [ -n "$bridges" ] || return 1
+  while read -r kind app where port proto _; do
+    [ "$kind" = allow ] || continue
+    n=$((n+1))
+    br=$(awk -v a="$app" '$2==a {print $1}' "$2"); [ -n "$br" ] || continue
+    [[ "$where" == *,* ]] && where="{ ${where//,/, } }"   # several addresses: a,b -> { a, b }
+    [[ "$port" == *,* ]] && port="{ ${port//,/, } }"       # several ports: 80,443 -> { 80, 443 }
+    local match="iifname \"$br\" ct original ip daddr $where"
+    case "$proto" in tcp|udp) match+=" meta l4proto $proto";; ""|any|both) ;; *) echo "WARNING: allow line $n: unknown protocol $proto" >&2; return 2;; esac
+    if [ "$port" != any ]; then
+      [ "$proto" = tcp ] || [ "$proto" = udp ] || match+=" meta l4proto { tcp, udp }"
+      match+=" ct original proto-dst $port"
+    fi
+    [ "$logal" = none ] || allow+="    $match $lg prefix \"pfw allow $n \""$'\n'
+    allow+="    $match counter return comment \"allow $n\""$'\n'
+  done < <(conf)
+  # DNS: "set dns lan" (port 53 anywhere in the home network) or a list of servers: "set dns 192.168.1.5:53, 192.168.1.6:5353"
+  local net="" dns="" dnsports="53" dnsl dnsmode a p
+  dnsl=$(setting dns); dnsl=${dnsl:-lan}
+  dnsmode=$(setting dns-mode); dnsmode=${dnsmode:-watch}
+  if [ "$dnsl" = lan ]; then
+    [ "$logal" = all ] && dns+="    ct original ip daddr { $lan } meta l4proto { tcp, udp } ct original proto-dst 53 $lg prefix \"pfw dns \""$'\n'
+    dns+="    ct original ip daddr { $lan } meta l4proto { tcp, udp } ct original proto-dst 53 return"$'\n'
+  else
+    for x in ${dnsl//,/ }; do
+      a=${x%:*}; p=${x##*:}; [ "$a" != "$x" ] || p=53
+      [[ "$a" =~ ^[0-9.]+$ && "$p" =~ ^[0-9]+$ ]] || { echo "WARNING: set dns: $x isn't address:port" >&2; return 2; }
+      [[ " $dnsports " == *" $p "* ]] || dnsports+=" $p"
+      [ "$logal" = all ] && dns+="    ct original ip daddr $a meta l4proto { tcp, udp } ct original proto-dst $p $lg prefix \"pfw dns \""$'\n'
+      dns+="    ct original ip daddr $a meta l4proto { tcp, udp } ct original proto-dst $p return"$'\n'
+    done
+    if [ "$dnsmode" = watch ]; then  # other DNS in the house still works, but is written down
+      dns+="    ct original ip daddr { $lan } meta l4proto { tcp, udp } ct original proto-dst 53 $lg prefix \"pfw dnsoff \""$'\n'
+      dns+="    ct original ip daddr { $lan } meta l4proto { tcp, udp } ct original proto-dst 53 return"$'\n'
+    fi
+  fi
+  [ "$logal" = all ] && net="    ip daddr != @private ct original ip daddr != @private $lg prefix \"pfw net \""$'\n'
+  # limit <tcp|udp> <published port> <address(es)>: only those may use a port Docker publishes
+  local limits="" lproto lport laddr
+  while read -r kind lproto lport laddr _; do
+    [ "$kind" = limit ] || continue
+    case "$lproto" in tcp|udp) ;; *) echo "WARNING: limit: protocol must be tcp or udp, not $lproto" >&2; return 2;; esac
+    [[ "$lport" =~ ^[0-9]+$ ]] || { echo "WARNING: limit: $lport isn't a port" >&2; return 2; }
+    [[ "$laddr" == *,* ]] && laddr="{ ${laddr//,/, } }"
+    limits+="    ct state new ct status dnat meta nfproto ipv4 meta l4proto $lproto ct original proto-dst $lport ip saddr != $laddr $lg prefix \"pfw limit \""$'\n'
+    limits+="    ct state new ct status dnat meta nfproto ipv4 meta l4proto $lproto ct original proto-dst $lport ip saddr != $laddr counter reject with icmpx type admin-prohibited"$'\n'
+  done < <(conf)
+  local logs=""
+  if [ -n "$watching" ]; then
+    logs+="    iifname { ${watching%, } } $lg prefix \"pfw watch \""$'\n'
+    [ "$watching" = "$bridges" ] || logs+="    iifname != { ${watching%, } } $lg prefix \"pfw block \""$'\n'
+  else
+    logs+="    $lg prefix \"pfw block \""$'\n'
+  fi
+  local last="    counter reject with icmpx type admin-prohibited" pass=""
+  [ "$m" = watch ] && last="    counter accept"
+  [ "$m" = block ] && [ -n "$watching" ] && pass="    iifname { ${watching%, } } counter accept"$'\n'
+  cat > "$1" <<NFT
+table $TABLE
+delete table $TABLE
+table $TABLE {
+  set private {
+    type ipv4_addr; flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+  }
+  # what was stopped. Entries drop off the list after 30 quiet days
+  set first {
+    type ifname . ipv4_addr . inet_proto . inet_service
+    flags dynamic,timeout; timeout 30d; size 65535
+  }
+  set seen {
+    type ifname . ipv4_addr . inet_proto . inet_service
+    flags dynamic,timeout; timeout 30d; size 65535
+  }
+  set late {
+    type ifname . ipv4_addr
+    flags dynamic,timeout; timeout 30d; size 65535
+  }
+  # DNS servers public apps really use (address . protocol . port)
+  set dnsused {
+    type ipv4_addr . inet_proto . inet_service
+    flags dynamic,timeout; timeout 30d; size 4096
+  }
+  # who uses the ports Docker publishes: each source is written down at most once an hour
+  set pubrecent {
+    type ipv4_addr . inet_proto . inet_service
+    flags dynamic,timeout; timeout 1h; size 65535
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    # a connection to a published port, before Docker's rules: the source is still the real one
+    ct state new ct status dnat oifname { "docker0", "br-*" } meta nfproto ipv4 meta l4proto { tcp, udp } ip saddr . meta l4proto . ct original proto-dst != @pubrecent add @pubrecent { ip saddr . meta l4proto . ct original proto-dst } log group $LOGGROUP prefix "pfw pub "
+$limits    iifname { ${bridges%, } } jump check
+  }
+  chain output {
+    type filter hook output priority -10; policy accept;
+    # this server using a published port (a proxy on the host network, say), or talking to a container
+    # directly (docker-proxy does that, which hides who really connected)
+    ct state new ct status dnat meta nfproto ipv4 meta l4proto { tcp, udp } ip saddr . meta l4proto . th dport != @pubrecent add @pubrecent { ip saddr . meta l4proto . th dport } log group $LOGGROUP prefix "pfw pubout "
+    ct state new oifname { "docker0", "br-*" } meta nfproto ipv4 meta l4proto { tcp, udp } ip saddr . meta l4proto . th dport != @pubrecent add @pubrecent { ip saddr . meta l4proto . th dport } log group $LOGGROUP prefix "pfw pubout "
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname { ${bridges%, } } jump check
+  }
+  chain check {
+    ct state established,related return
+    # containers on the same network may talk to each other
+$same    meta l4proto { tcp, udp } ct original proto-dst { ${dnsports// /, } } update @dnsused { ct original ip daddr . meta l4proto . ct original proto-dst counter }
+    # the internet is fine
+$net    ip daddr != @private ct original ip daddr != @private return
+    # looking up names
+$dns    # what each app is allowed to reach
+$allow    # everything else in the house
+    meta nfproto ipv4 tcp flags & (fin | syn | rst | ack) != syn limit rate 5/second log group $LOGGROUP prefix "pfw late "
+    meta nfproto ipv4 tcp flags & (fin | syn | rst | ack) != syn update @late { iifname . ip daddr counter } goto stop
+    meta nfproto ipv4 meta l4proto { tcp, udp } add @first { iifname . ct original ip daddr . meta l4proto . ct original proto-dst }
+    meta nfproto ipv4 meta l4proto { tcp, udp } update @seen { iifname . ct original ip daddr . meta l4proto . ct original proto-dst counter }
+$logs    goto stop
+  }
+  chain stop {
+$pass$last
+  }
+}
+NFT
+}
+
+apply() {
+  local t r
+  if ! conf | awk '$1=="app" && $3!="paused" {f=1} END {exit !f}'; then  # no apps to check: no rules
+    nft delete table $TABLE 2>/dev/null; rm -f "$RULES"; : > "$NAMES"; return 0
+  fi
+  t=$(mktemp -d "$DIR/tmp.XXXXXX")
+  build "$t/rules" "$t/names"; r=$?
+  if [ $r != 0 ]; then rm -f "$t/rules" "$t/names"; rmdir "$t"; [ "$1" = quiet ] && return 0
+    [ $r = 1 ] && die "found none of the networks, is Docker running? Nothing was changed"
+    die "there's a mistake in $CONF. Nothing was changed"; fi
+  if cmp -s "$t/rules" "$RULES" && nft list table $TABLE >/dev/null 2>&1; then mv "$t/names" "$NAMES"; rm -f "$t/rules"; rmdir "$t"; return 0; fi
+  if ! nft -c -f "$t/rules"; then rm -f "$t/rules" "$t/names"; rmdir "$t"; die "there's a mistake in $CONF. Nothing was changed"; fi
+  nft -f "$t/rules" && mv "$t/rules" "$RULES" && mv "$t/names" "$NAMES" && date +%s > "$DIR/since"; rmdir "$t"
+}
+
+case "$1" in
+  watch|block) old=$(mode); echo "$1" > "$DIR/mode"; ( apply ) || { echo "$old" > "$DIR/mode"; exit 1; }; echo "public-firewall is now: $1";;
+  off)    echo off > "$DIR/mode"; nft delete table $TABLE 2>/dev/null; echo "public-firewall is now: off";;
+  reload) case "$(mode)" in off) echo "public-firewall is off, nothing to reload";; *) apply && echo "public-firewall reloaded: $(mode)";; esac;;
+  check)  t=$(mktemp -d); build "$t/rules" "$t/names"; r=$?; [ $r = 0 ] && { nft -c -f "$t/rules"; r=$?; }; rm -rf "$t"; [ $r = 0 ] && echo "config is OK"; exit $r;;
+  boot)   [ "$(mode)" = off ] || [ ! -f "$RULES" ] || { nft -f "$RULES" && date +%s > "$DIR/since"; };;
+  sync)   [ "$(mode)" = off ] || apply quiet 2>/dev/null;;
+  version) echo "$VERSION";;
+  clear)  for x in first seen late dnsused; do nft flush set $TABLE $x || exit 1; done; date +%s > "$DIR/since"; echo "the list is empty again";;
+  status)
+    echo "mode: $(mode)"
+    nft list table $TABLE >/dev/null 2>&1 || { echo "no rules loaded"; exit 0; }
+    nft -j list table $TABLE | python3 -c '
+import ipaddress, json, signal, subprocess, sys, time
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+names, conf, since, mode = sys.argv[1:]
+run = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout
+now, DAYS = time.time(), 30 * 86400
+when = lambda t: time.strftime("%a %d %b %H:%M", time.localtime(t))
+names = dict(l.split() for l in open(names))
+sets = {x["set"]["name"]: x["set"].get("elem", []) for x in json.load(sys.stdin)["nftables"] if "set" in x}
+if "first" not in sets: sys.exit("run: public-firewall " + mode + "   (the old rules are still loaded)")
+def rows(name): # what -> (time it was added or last used, how many)
+    out = {}
+    for e in sets[name]:
+        e = e.get("elem", e)
+        out[tuple(e["val"]["concat"])] = (now - DAYS + e.get("expires", DAYS), e.get("counter", {}).get("packets", 0))
+    return out
+known = {} # name lines in the config
+for l in open(conf):
+    w = l.split("#")[0].split(None, 2)
+    if len(w) == 3 and w[0] == "name": known[w[1]] = w[2].strip()
+mine, casts = set(), {"255.255.255.255"}
+for i in json.loads(run("ip", "-j", "-4", "addr") or "[]"):
+    for a in i.get("addr_info", []):
+        mine.add(a["local"]); casts.add(str(ipaddress.ip_network(a["local"] + "/" + str(a["prefixlen"]), False).broadcast_address) if a["prefixlen"] < 31 else "255.255.255.255")
+ports = {}
+for l in run("docker", "ps", "--format", "{{.Names}}\t{{.Ports}}").splitlines():
+    n, _, p = l.partition("\t")
+    for x in p.split(", "):
+        if "->" in x: ports[x.split("->")[0].rsplit(":", 1)[-1] + "/" + x.rsplit("/", 1)[-1]] = n
+def table(title, lines):
+    if not lines: return
+    head = ("APP", "WANTED", "WHAT THAT IS", "FIRST", "LAST", "TRIES")
+    w = [max(len(str(r[c])) for r in [head] + lines) for c in range(6)]
+    print("\n" + title)
+    for r in [head] + lines: print("  " + "  ".join(str(v).ljust(x) for v, x in zip(r, w)).rstrip())
+first, look, noise = rows("first"), [], []
+for k, (last, n) in sorted(rows("seen").items(), key=lambda x: -x[1][0]):
+    br, ip, proto, port = k
+    cast = ip in casts or 224 <= int(ip.split(".")[0]) <= 239
+    if proto == "udp" and cast: what, to = "looking for devices", noise
+    elif proto == "udp" and port == 5351 and ip in mine: what, to = "asking for an open port", noise
+    elif ip in mine: what, to = ports.get(f"{port}/{proto}", "this server"), look
+    else: what, to = known.get(ip, "?"), look
+    to.append((names.get(br, br), f"{ip}:{port}/{proto}", what, when(first.get(k, (last,))[0]), when(last), n))
+try: print("list started:", when(int(open(since).read())))
+except (OSError, ValueError): pass
+table("Blocked, worth a look:" if mode == "block" else "Would have been blocked, worth a look:", look)
+if not look: print("\nNothing worth a look.")
+table("Normal background noise:", noise)
+late = sorted(rows("late").items(), key=lambda x: -x[1][0])
+if late: print("\nLate replies to connections that had already closed (harmless):")
+for (br, ip), (last, n) in late: print(f"  {names.get(br, br)} -> {ip}  {known.get(ip, str())}  last {when(last)}, {n} in total")' "$NAMES" "$CONF" "$DIR/since" "$(mode)";;
+  *) echo "usage: public-firewall watch|block|off|reload|check|status|clear"; exit 1;;
+esac
